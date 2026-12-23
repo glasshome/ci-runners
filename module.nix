@@ -121,6 +121,15 @@ let
   '';
   # A home image build holds its node_modules layer up to three times while it commits, beside another runner's build.
   minFreeGiB = 25;
+  # Folders of ~/.cache a job rebuilds when they are gone; the rest holds browsers and the test ledger.
+  rebuiltCaches = [
+    "glasshome-gallery-build"
+    "glasshome-gallery-builds"
+    "glasshome-ui-drive"
+    "glasshome-ui-preview"
+    "glasshome/lib-dist"
+    "glasshome/vitest-*"
+  ];
   userOf = i: "ci-runner-${toString i}";
   homeOf = i: "/var/lib/${userOf i}";
 in
@@ -423,12 +432,14 @@ in
               if [ "$free" -lt ${toString minFreeGiB} ]; then
                 echo "''${free}G free, under ${toString minFreeGiB}G: pruning the whole store"
                 ${docker}/bin/docker system prune --all --force
+                rm -rf ${lib.concatMapStringsSep " " (dir: "${homeOf i}/.cache/${dir}") rebuiltCaches}
               else
                 # Untagged images only: until= reads an image's build date, which for a pulled image is weeks old on its first day here.
                 ${docker}/bin/docker system prune --force --filter until=72h
               fi
               ${docker}/bin/docker volume prune --force
               find /var/tmp -maxdepth 1 -user ${userOf i} \( -name 'container_images_*' -o -name 'buildah*' \) -mmin +360 -exec rm -rf {} + 2>/dev/null || true
+              find ${homeOf i}/.cache/glasshome -mindepth 2 -maxdepth 2 -path '*/vitest-*/*' -mtime +3 -exec rm -rf {} + 2>/dev/null || true
               find ${homeOf i}/.bun/install/cache -mindepth 1 -maxdepth 1 -atime +30 -exec rm -rf {} + 2>/dev/null || true
             '';
           };
@@ -436,25 +447,27 @@ in
       ))
       {
         ci-runner-reclaim = {
-          description = "Prune idle runners' Podman stores, largest first, until the disk is above the floor";
+          description = "Prune idle runners' Podman stores and rebuilt caches, largest first, until the disk is above the floor";
           serviceConfig.Type = "oneshot";
           path = [
             pkgs.coreutils
             pkgs.procps
             pkgs.systemd
           ];
-          # Each runner prunes only its own store, so stores of runners that sat idle fill the disk under a busy one.
+          # Each runner prunes only its own files, so those of runners that sat idle fill the disk under a busy one.
           script = ''
             freeGiB() { df --output=avail -B1G / | tail -1 | tr -d ' '; }
             [ "$(freeGiB)" -ge ${toString minFreeGiB} ] && exit 0
             for i in $(for i in ${toString indices}; do
-                echo "$(du -xs /var/lib/ci-runner-$i/.local/share/containers 2>/dev/null | cut -f1) $i"
+                echo "$(du -xsc /var/lib/ci-runner-$i/{.local/share/containers,.cache} 2>/dev/null | tail -1 | cut -f1) $i"
               done | sort -rn | cut -d' ' -f2); do
               [ "$(freeGiB)" -ge ${toString minFreeGiB} ] && exit 0
               pgrep -u ci-runner-$i -f Runner.Worker >/dev/null && continue
               echo "$(freeGiB)G free, under ${toString minFreeGiB}G: pruning ci-runner-$i's store"
               systemctl start ci-runner-prune-$i.service || true
             done
+            [ "$(freeGiB)" -ge ${toString minFreeGiB} ] ||
+              echo "$(freeGiB)G free, still under ${toString minFreeGiB}G with every idle runner pruned: a job may run out of disk"
           '';
         };
       }
