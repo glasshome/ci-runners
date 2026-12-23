@@ -149,9 +149,13 @@ in
     machine.succeed("systemctl start probe.service || (journalctl -u probe --no-pager | tail -60; journalctl _UID=$(id -u ci-runner-1) --no-pager | grep -iE 'restart|cleanup|conmon|error' | tail -30; exit 1)")
     machine.succeed("test -f /var/lib/ci-runner-1/probe-passed")
     # The 8 GB test disk is under the free-space floor, so the prune empties the store.
+    machine.succeed("runuser -u ci-runner-1 -- sh -c 'cd && mkdir -p .cache/glasshome-ui-drive/checkout/run-aaaaaa .cache/glasshome/vitest-dash/0123 .cache/glasshome/test-results .cache/ms-playwright/chromium && touch .cache/glasshome/test-results/ledger.json'")
     machine.succeed("systemctl start ci-runner-prune-1.service")
     machine.succeed("journalctl -u ci-runner-prune-1 --no-pager | grep -q 'pruning the whole store'")
     machine.succeed("test -z \"$(runuser -u ci-runner-1 -- env XDG_RUNTIME_DIR=/run/user/$(id -u ci-runner-1) podman images -q)\"")
+    # Caches a job rebuilds go too; the test ledger and the browsers stay.
+    machine.succeed("test -z \"$(ls -A /var/lib/ci-runner-1/.cache/glasshome-ui-drive /var/lib/ci-runner-1/.cache/glasshome/vitest-dash 2>/dev/null | grep -v :)\"")
+    machine.succeed("test -f /var/lib/ci-runner-1/.cache/glasshome/test-results/ledger.json && test -d /var/lib/ci-runner-1/.cache/ms-playwright/chromium")
     # Another runner's store, left full while it sat idle, is pruned too.
     machine.wait_until_succeeds("test -S /run/user/$(id -u ci-runner-2)/podman/podman.sock")
     machine.succeed("runuser -u ci-runner-2 -- env XDG_RUNTIME_DIR=/run/user/$(id -u ci-runner-2) podman load -i ${base}")
