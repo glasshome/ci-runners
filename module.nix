@@ -62,6 +62,37 @@ let
         | ${pkgs.gnugrep}/bin/grep -q . || rm -rf "$dir"
     done
   '';
+  # A killed build's mounts outlive it, and deleting through one would reach the files behind it.
+  removeUnmounted = pkgs.writeShellScript "ci-runner-remove-unmounted" ''
+    mounts() {
+      while read -r _ _ _ _ mount _; do
+        case "$mount" in "$1" | "$1"/*) echo "$mount" ;; esac
+      done < /proc/self/mountinfo
+    }
+    for path; do
+      mounts "$path" | sort -r | xargs -r -d '\n' -n1 ${pkgs.util-linux}/bin/umount --lazy
+      if [ -n "$(mounts "$path")" ]; then
+        echo "$path is still mounted: kept"
+      else
+        rm -rf "$path"
+      fi
+    done
+  '';
+  # Each browser bump leaves the previous version behind; the newest stays even when unused, since an install would fetch it again.
+  dropOldBrowsers = pkgs.writeShellScript "ci-runner-drop-old-browsers" ''
+    drop() {
+      while read -r dir; do
+        ${pkgs.findutils}/bin/find "$dir" -type f -perm -u+x -atime -30 | ${pkgs.gnugrep}/bin/grep -q . || rm -rf "$dir"
+      done
+    }
+    cd "$HOME/.cache" 2>/dev/null || exit 0
+    for browser in puppeteer/*/; do
+      ls -d "$browser"*/ 2>/dev/null | sort -V | head -n -1 | drop
+    done
+    for browser in $(ls ms-playwright 2>/dev/null | ${pkgs.gnused}/bin/sed -n 's/-[0-9]*$//p' | sort -u); do
+      ls -d ms-playwright/"$browser"-[0-9]*/ | sort -V | head -n -1 | drop
+    done
+  '';
   upgrade = ''
     set -euo pipefail
     state=/var/lib/ci-runner-upgrade
@@ -427,27 +458,55 @@ in
               WorkingDirectory = homeOf i;
             };
             environment.HOME = homeOf i;
+            path = [
+              pkgs.coreutils
+              pkgs.findutils
+              pkgs.procps
+            ];
             script = ''
-              free=$(df --output=avail -B1G / | tail -1 | tr -d ' ')
-              if [ "$free" -lt ${toString minFreeGiB} ]; then
-                echo "''${free}G free, under ${toString minFreeGiB}G: pruning the whole store"
-                ${docker}/bin/docker system prune --all --force
-                rm -rf ${lib.concatMapStringsSep " " (dir: "${homeOf i}/.cache/${dir}") rebuiltCaches}
-              else
-                # Untagged images only: until= reads an image's build date, which for a pulled image is weeks old on its first day here.
-                ${docker}/bin/docker system prune --force --filter until=72h
+              busy() { pgrep -u ${userOf i} -f Runner.Worker >/dev/null; }
+              low() { free=$(df --output=avail -B1G / | tail -1 | tr -d ' '); [ "$free" -lt ${toString minFreeGiB} ]; }
+              # In the user's namespace: a build's files can belong to its container's users, or refuse their owner.
+              remove() {
+                xargs -0r env XDG_RUNTIME_DIR="/run/user/$(id -u)" PATH="/run/wrappers/bin:$PATH" \
+                  ${podman}/bin/podman unshare ${removeUnmounted} || true
+              }
+              if busy; then
+                echo "a job is running: nothing pruned"
+                exit 0
               fi
+
+              # No job runs, so a container, a build's working container or its temporary files were left by a killed one.
+              ${docker}/bin/docker rm --all --force --volumes || true
+              find /var/tmp -maxdepth 1 -user ${userOf i} ! -name 'buildah-cache-*' \
+                \( -name 'container_images_*' -o -name 'buildah*' -o -name 'libpod_builder*' -o -name 'auth.json.*' \) -print0 | remove
+              # Untagged images only: until= reads an image's build date, which for a pulled image is weeks old on its first day here.
+              ${docker}/bin/docker system prune --force --build --filter until=72h
               ${docker}/bin/docker volume prune --force
-              find /var/tmp -maxdepth 1 -user ${userOf i} \( -name 'container_images_*' -o -name 'buildah*' \) -mmin +360 -exec rm -rf {} + 2>/dev/null || true
+
+              ${dropOldBrowsers}
+              find /var/tmp -maxdepth 1 -user ${userOf i} -name 'buildah-cache-*' -mtime +7 -print0 | remove
               find ${homeOf i}/.cache/glasshome -mindepth 2 -maxdepth 2 -path '*/vitest-*/*' -mtime +3 -exec rm -rf {} + 2>/dev/null || true
               find ${homeOf i}/.bun/install/cache -mindepth 1 -maxdepth 1 -atime +30 -exec rm -rf {} + 2>/dev/null || true
+
+              # Cheapest first: a build cache costs seconds to rebuild, the pulled images gigabytes to download.
+              if low && ! busy; then
+                echo "''${free}G free, under ${toString minFreeGiB}G: pruning the build caches"
+                ${docker}/bin/docker system prune --force
+                rm -rf ${lib.concatMapStringsSep " " (dir: "${homeOf i}/.cache/${dir}") rebuiltCaches}
+                find /var/tmp -maxdepth 1 -user ${userOf i} -name 'buildah-cache-*' -print0 | remove
+              fi
+              if low && ! busy; then
+                echo "''${free}G free, still under ${toString minFreeGiB}G: pruning the whole store"
+                ${docker}/bin/docker system prune --all --force
+              fi
             '';
           };
         }) indices
       ))
       {
         ci-runner-reclaim = {
-          description = "Prune idle runners' Podman stores and rebuilt caches, largest first, until the disk is above the floor";
+          description = "Prune idle runners, largest first, until the disk is above the floor";
           serviceConfig.Type = "oneshot";
           path = [
             pkgs.coreutils
@@ -486,19 +545,6 @@ in
     ];
 
     systemd.timers = lib.mkMerge [
-      (lib.listToAttrs (
-        map (i: {
-          name = "ci-runner-prune-${toString i}";
-          value = {
-            wantedBy = [ "timers.target" ];
-            timerConfig = {
-              OnCalendar = "daily";
-              Persistent = true;
-              RandomizedDelaySec = "1h";
-            };
-          };
-        }) indices
-      ))
       (lib.mkIf (cfg.upgradeFlake != null) {
         ci-runner-upgrade = {
           wantedBy = [ "timers.target" ];
