@@ -160,6 +160,7 @@ in
         machine.wait_until_succeeds("pgrep -f '[s]leep 987'")
         machine.succeed("pkill -9 -u ci-runner-1 podman; pkill -9 -f '[s]leep 987'; sleep 2")
         machine.succeed("mkdir -p /var/tmp/container_images_storage1 && chown ci-runner-1 /var/tmp/container_images_storage1")
+        machine.succeed("ls -d /var/tmp/buildah[0-9]*")
         assert working_containers() > 0, "the killed build left no container, so this test proves nothing"
 
     def working_containers():
@@ -183,7 +184,7 @@ in
     machine.succeed("systemctl start ci-runner-prune-1.service")
     assert working_containers() == 0, "a killed job's containers survived the prune"
     machine.succeed(kept)
-    machine.succeed("test ! -e /var/tmp/container_images_storage1 && test -d /var/tmp/buildah-cache-1")
+    machine.succeed("test -z \"$(ls -d /var/tmp/container_images_* /var/tmp/buildah[0-9]* /var/tmp/buildah-context-* 2>/dev/null)\" && test -d /var/tmp/buildah-cache-1")
     machine.succeed("cd /var/lib/ci-runner-1/.cache/ms-playwright && test ! -e chromium-9 && test -d chromium-10 && test -d chromium-11")
 
     # Under the floor only by what a killed build holds: removing that is enough.

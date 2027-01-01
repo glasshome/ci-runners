@@ -450,6 +450,11 @@ in
             script = ''
               busy() { pgrep -u ${userOf i} -f Runner.Worker >/dev/null; }
               low() { free=$(df --output=avail -B1G / | tail -1 | tr -d ' '); [ "$free" -lt ${toString minFreeGiB} ]; }
+              # In the user's namespace: a build's files can belong to its container's users, or refuse their owner.
+              remove() {
+                xargs -0r env XDG_RUNTIME_DIR="/run/user/$(id -u)" PATH="/run/wrappers/bin:$PATH" \
+                  ${podman}/bin/podman unshare rm -rf || true
+              }
               if busy; then
                 echo "a job is running: nothing pruned"
                 exit 0
@@ -458,13 +463,13 @@ in
               # No job runs, so a container, a build's working container or its temporary files were left by a killed one.
               ${docker}/bin/docker rm --all --force --volumes || true
               find /var/tmp -maxdepth 1 -user ${userOf i} ! -name 'buildah-cache-*' \
-                \( -name 'container_images_*' -o -name 'buildah*' -o -name 'libpod_builder*' -o -name 'auth.json.*' \) -exec rm -rf {} + || true
+                \( -name 'container_images_*' -o -name 'buildah*' -o -name 'libpod_builder*' -o -name 'auth.json.*' \) -print0 | remove
               # Untagged images only: until= reads an image's build date, which for a pulled image is weeks old on its first day here.
               ${docker}/bin/docker system prune --force --build --filter until=72h
               ${docker}/bin/docker volume prune --force
 
               ${dropOldBrowsers}
-              find /var/tmp -maxdepth 1 -user ${userOf i} -name 'buildah-cache-*' -mtime +7 -exec rm -rf {} + || true
+              find /var/tmp -maxdepth 1 -user ${userOf i} -name 'buildah-cache-*' -mtime +7 -print0 | remove
               find ${homeOf i}/.cache/glasshome -mindepth 2 -maxdepth 2 -path '*/vitest-*/*' -mtime +3 -exec rm -rf {} + 2>/dev/null || true
               find ${homeOf i}/.bun/install/cache -mindepth 1 -maxdepth 1 -atime +30 -exec rm -rf {} + 2>/dev/null || true
 
@@ -473,7 +478,7 @@ in
                 echo "''${free}G free, under ${toString minFreeGiB}G: pruning the build caches"
                 ${docker}/bin/docker system prune --force
                 rm -rf ${lib.concatMapStringsSep " " (dir: "${homeOf i}/.cache/${dir}") rebuiltCaches}
-                find /var/tmp -maxdepth 1 -user ${userOf i} -name 'buildah-cache-*' -exec rm -rf {} + || true
+                find /var/tmp -maxdepth 1 -user ${userOf i} -name 'buildah-cache-*' -print0 | remove
               fi
               if low && ! busy; then
                 echo "''${free}G free, still under ${toString minFreeGiB}G: pruning the whole store"
