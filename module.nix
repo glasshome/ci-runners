@@ -62,6 +62,22 @@ let
         | ${pkgs.gnugrep}/bin/grep -q . || rm -rf "$dir"
     done
   '';
+  # A killed build's mounts outlive it, and deleting through one would reach the files behind it.
+  removeUnmounted = pkgs.writeShellScript "ci-runner-remove-unmounted" ''
+    mounts() {
+      while read -r _ _ _ _ mount _; do
+        case "$mount" in "$1" | "$1"/*) echo "$mount" ;; esac
+      done < /proc/self/mountinfo
+    }
+    for path; do
+      mounts "$path" | sort -r | xargs -r -d '\n' -n1 ${pkgs.util-linux}/bin/umount --lazy
+      if [ -n "$(mounts "$path")" ]; then
+        echo "$path is still mounted: kept"
+      else
+        rm -rf "$path"
+      fi
+    done
+  '';
   # Each browser bump leaves the previous version behind; the newest stays even when unused, since an install would fetch it again.
   dropOldBrowsers = pkgs.writeShellScript "ci-runner-drop-old-browsers" ''
     drop() {
@@ -453,7 +469,7 @@ in
               # In the user's namespace: a build's files can belong to its container's users, or refuse their owner.
               remove() {
                 xargs -0r env XDG_RUNTIME_DIR="/run/user/$(id -u)" PATH="/run/wrappers/bin:$PATH" \
-                  ${podman}/bin/podman unshare rm -rf || true
+                  ${podman}/bin/podman unshare ${removeUnmounted} || true
               }
               if busy; then
                 echo "a job is running: nothing pruned"
