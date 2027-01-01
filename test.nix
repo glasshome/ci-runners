@@ -86,7 +86,8 @@ in
     {
       imports = [ ./module.nix ];
       virtualisation.memorySize = 4096;
-      virtualisation.diskSize = 8192;
+      # Sparse; above the free-space floor until the test fills it.
+      virtualisation.diskSize = 40960;
 
       glasshome.ciRunner = {
         enable = true;
@@ -148,7 +149,53 @@ in
     machine.wait_until_succeeds("test -S /run/user/$(id -u ci-runner-1)/podman/podman.sock")
     machine.succeed("systemctl start probe.service || (journalctl -u probe --no-pager | tail -60; journalctl _UID=$(id -u ci-runner-1) --no-pager | grep -iE 'restart|cleanup|conmon|error' | tail -30; exit 1)")
     machine.succeed("test -f /var/lib/ci-runner-1/probe-passed")
-    # The 8 GB test disk is under the free-space floor, so the prune empties the store.
+    uid = machine.succeed("id -u ci-runner-1").strip()
+    as_runner = f"runuser -u ci-runner-1 -- env -C /var/lib/ci-runner-1 XDG_RUNTIME_DIR=/run/user/{uid} "
+    free = lambda: int(machine.succeed("df --output=avail -B1G / | tail -1"))
+
+    def killed_build():
+        """A build whose process dies mid-step, as a cancelled job's does, holding 3 GB."""
+        machine.succeed("mkdir -p /tmp/killed && printf 'FROM localhost/probe-base:latest\\nRUN fallocate -l 3G /left && sleep 987\\n' > /tmp/killed/Dockerfile")
+        machine.succeed(f"{as_runner} sh -c 'podman build --network none /tmp/killed >/tmp/killed.log 2>&1 &'")
+        machine.wait_until_succeeds("pgrep -f '[s]leep 987'")
+        machine.succeed("pkill -9 -u ci-runner-1 podman; pkill -9 -f '[s]leep 987'; sleep 2")
+        machine.succeed("mkdir -p /var/tmp/container_images_storage1 && chown ci-runner-1 /var/tmp/container_images_storage1")
+        assert working_containers() > 0, "the killed build left no container, so this test proves nothing"
+
+    def working_containers():
+        return int(machine.succeed(f"{as_runner} podman ps --all --external --quiet | wc -l"))
+
+    kept = f"{as_runner} podman image exists localhost/probe-base:latest"
+
+    # What a killed job leaves goes; the image the next job needs stays.
+    machine.succeed(f"{as_runner} podman run -d --name forgotten localhost/probe-base:latest sleep 9999")
+    killed_build()
+    machine.succeed("mkdir -p /var/tmp/buildah-cache-1 && chown ci-runner-1 /var/tmp/buildah-cache-1")
+    # A browser version is dropped when a newer one is there and nothing ran it for a month.
+    machine.succeed("runuser -u ci-runner-1 -- sh -c 'cd && for v in 9 10 11; do mkdir -p .cache/ms-playwright/chromium-$v && touch .cache/ms-playwright/chromium-$v/chrome && chmod +x .cache/ms-playwright/chromium-$v/chrome; done; touch -d \"40 days ago\" .cache/ms-playwright/chromium-9/chrome .cache/ms-playwright/chromium-11/chrome'")
+    # Under a running job nothing is touched.
+    machine.succeed("systemd-run --unit=job --uid=ci-runner-1 ${pkgs.bash}/bin/bash -c 'while :; do ${pkgs.coreutils}/bin/sleep 1; done' Runner.Worker")
+    machine.wait_until_succeeds("pgrep -u ci-runner-1 -f Runner.Worker")
+    before = working_containers()
+    machine.succeed("systemctl start ci-runner-prune-1.service")
+    assert working_containers() == before, "the prune touched a runner with a job"
+    machine.succeed("systemctl stop job")
+    machine.succeed("systemctl start ci-runner-prune-1.service")
+    assert working_containers() == 0, "a killed job's containers survived the prune"
+    machine.succeed(kept)
+    machine.succeed("test ! -e /var/tmp/container_images_storage1 && test -d /var/tmp/buildah-cache-1")
+    machine.succeed("cd /var/lib/ci-runner-1/.cache/ms-playwright && test ! -e chromium-9 && test -d chromium-10 && test -d chromium-11")
+
+    # Under the floor only by what a killed build holds: removing that is enough.
+    killed_build()
+    machine.succeed(f"fallocate -l {free() - 24}G /fill")
+    assert free() < 25
+    machine.succeed("systemctl start ci-runner-prune-1.service")
+    machine.succeed(kept)
+    machine.fail("journalctl -u ci-runner-prune-1 --no-pager | grep -q 'pruning the whole store'")
+
+    # Still under the floor after the leftovers and the build caches: the store goes too.
+    machine.succeed(f"fallocate -l {free() - 15}G /fill2")
     machine.succeed("runuser -u ci-runner-1 -- sh -c 'cd && mkdir -p .cache/glasshome-ui-drive/checkout/run-aaaaaa .cache/glasshome/vitest-dash/0123 .cache/glasshome/test-results .cache/ms-playwright/chromium && touch .cache/glasshome/test-results/ledger.json'")
     machine.succeed("systemctl start ci-runner-prune-1.service")
     machine.succeed("journalctl -u ci-runner-prune-1 --no-pager | grep -q 'pruning the whole store'")
